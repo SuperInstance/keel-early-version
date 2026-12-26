@@ -136,7 +136,57 @@ fn save_manifest(keel_dir: &Path, manifest: &KeelManifest) -> Result<(), String>
     fs::write(&path, contents).map_err(|e| format!("Cannot write {}: {}", path.display(), e))
 }
 
+/// A TOML string, escaped as needed.
+fn quoted(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+/// The path `prune` may remove: something inside the project, but not the
+/// project itself, its `.keel` folder or its build record.
+fn prune_path(project: &Path, target: &str) -> Result<PathBuf, String> {
+    let refuse = |why: &str| {
+        format!(
+            "Refusing to prune '{}': {}. Nothing was removed.",
+            target, why
+        )
+    };
+    let trimmed = target.trim_end_matches(['/', std::path::MAIN_SEPARATOR]);
+    if Path::new(trimmed).is_absolute() {
+        return Err(refuse(
+            "give a path inside the project, not an absolute one",
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split(['/', std::path::MAIN_SEPARATOR]).collect();
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "" | "." | "..") || p.contains(':'))
+    {
+        return Err(refuse("empty, '.', '..' and ':' are not allowed"));
+    }
+    let path = parts
+        .iter()
+        .fold(project.to_path_buf(), |p, part| p.join(part));
+    let project = fs::canonicalize(project).map_err(|e| refuse(&e.to_string()))?;
+    // Links on the way must not lead out. The last part is not followed.
+    let parent = path.parent().ok_or_else(|| refuse("no parent folder"))?;
+    let real = match fs::canonicalize(parent) {
+        Ok(real) => real.join(parts[parts.len() - 1]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(refuse(&e.to_string())),
+    };
+    match real.strip_prefix(&project) {
+        Ok(rest) => match rest.components().next() {
+            Some(first) if first.as_os_str() != ".keel" && rest != Path::new("refits") => Ok(real),
+            _ => Err(refuse("that is the keel or its build record")),
+        },
+        Err(_) => Err(refuse("it is outside the project")),
+    }
+}
+
 fn cmd_init(name: &str, heading: &str, specialists: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("The vessel needs a name.".to_string());
+    }
     let target = PathBuf::from(name);
     if target.exists() {
         return Err(format!(
@@ -189,9 +239,9 @@ fn cmd_init(name: &str, heading: &str, specialists: &str) -> Result<(), String> 
 # Everything in this project orients toward the center.
 
 [keel]
-name = "{}"
+name = {}
 keel_date = "{}"
-heading = "{}"
+heading = {}
 
 [field]
 center = "self"
@@ -200,12 +250,12 @@ specialists = [{}]
 # No rules. No plugins. No dependencies.
 # Just orientation.
 "#,
-        name,
+        quoted(name),
         now,
-        heading,
+        quoted(heading),
         specialist_list
             .iter()
-            .map(|s| format!("\"{}\"", s))
+            .map(|s| quoted(s))
             .collect::<Vec<_>>()
             .join(", "),
     );
@@ -365,19 +415,17 @@ fn cmd_status() -> Result<(), String> {
     if agents_dir.exists() {
         println!("   Agents:");
         if let Ok(entries) = fs::read_dir(&agents_dir) {
-            for entry_res in entries {
-                if let Ok(entry) = entry_res {
-                    if let Ok(ft) = entry.file_type() {
-                        if ft.is_dir() {
-                            let agent_toml = entry.path().join("agent.toml");
-                            if agent_toml.exists() {
-                                if let Ok(contents) = fs::read_to_string(&agent_toml) {
-                                    if let Ok(agent) = toml::from_str::<AgentArchetype>(&contents) {
-                                        println!(
-                                            "      🚢 {} — {} (heading: {})",
-                                            agent.name, agent.role, agent.heading
-                                        );
-                                    }
+            for entry in entries.flatten() {
+                if let Ok(ft) = entry.file_type() {
+                    if ft.is_dir() {
+                        let agent_toml = entry.path().join("agent.toml");
+                        if agent_toml.exists() {
+                            if let Ok(contents) = fs::read_to_string(&agent_toml) {
+                                if let Ok(agent) = toml::from_str::<AgentArchetype>(&contents) {
+                                    println!(
+                                        "      🚢 {} — {} (heading: {})",
+                                        agent.name, agent.role, agent.heading
+                                    );
                                 }
                             }
                         }
@@ -409,6 +457,7 @@ fn cmd_prune(target: &str, reason: &str) -> Result<(), String> {
     let mut manifest = load_manifest(&keel_dir)?;
     let project_dir = keel_dir.parent().unwrap();
     let now = Utc::now().to_rfc3339();
+    let target_path = prune_path(project_dir, target)?;
 
     // Record the prune
     manifest.keel.refits += 1;
@@ -428,21 +477,20 @@ fn cmd_prune(target: &str, reason: &str) -> Result<(), String> {
     fs::write(&refit_file, &contents).map_err(|e| format!("Cannot write refit record: {}", e))?;
 
     // Remove the target if it exists in our workspace
-    let target_path = project_dir.join(target);
-    if target_path.exists() {
-        if target_path.is_dir() {
-            fs::remove_dir_all(&target_path)
-                .map_err(|e| format!("Cannot remove {}: {}", target_path.display(), e))?;
-        } else {
-            fs::remove_file(&target_path)
-                .map_err(|e| format!("Cannot remove {}: {}", target_path.display(), e))?;
+    match fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            let removed = if meta.is_dir() {
+                fs::remove_dir_all(&target_path)
+            } else {
+                fs::remove_file(&target_path)
+            };
+            removed.map_err(|e| format!("Cannot remove {}: {}", target_path.display(), e))?;
+            println!("✂️  Pruned: {}", target);
         }
-        println!("✂️  Pruned: {}", target);
-    } else {
-        println!(
+        Err(_) => println!(
             "⚠️  Recorded prune for '{}' but couldn't find it to remove.",
             target
-        );
+        ),
     }
 
     println!("   Reason: {}", reason);
@@ -497,23 +545,22 @@ fn cmd_launch(message: Option<String>) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
 
     let msg = message.unwrap_or_default();
-    let launch_content = format!(
-        r#"{{
-  "vessel": "{}",
-  "keel_date": "{}",
-  "splash_date": "{}",
-  "refits_at_launch": {},
-  "heading": "{}",
-  "message": "{}"
-}}
-"#,
-        manifest.keel.name,
-        manifest.keel.keel_date,
-        now,
-        manifest.keel.refits,
-        manifest.keel.heading,
-        msg,
-    );
+    let launch = serde_json::json!({
+        "vessel": manifest.keel.name,
+        "keel_date": manifest.keel.keel_date,
+        "splash_date": now,
+        "refits_at_launch": manifest.keel.refits,
+        "heading": manifest.keel.heading,
+        "message": msg,
+    });
+    let launch_content = serde_json::to_string_pretty(&launch).map_err(|e| e.to_string())? + "\n";
+    let days = chrono::DateTime::parse_from_rfc3339(&manifest.keel.keel_date)
+        .map(|laid| {
+            (Utc::now() - laid.with_timezone(&Utc))
+                .num_days()
+                .to_string()
+        })
+        .unwrap_or_else(|_| "unknown".to_string());
 
     let splash_file = project_dir.join("refits").join("splash.json");
     fs::write(&splash_file, &launch_content)
@@ -521,7 +568,7 @@ fn cmd_launch(message: Option<String>) -> Result<(), String> {
 
     println!("🚢 {} launched! ({})", manifest.keel.name, now);
     println!("   Keel laid:  {}", manifest.keel.keel_date);
-    println!("   On the ways: {} days", "?"); // could calc diff
+    println!("   On the ways: {} days", days);
     println!("   Refits:     {}", manifest.keel.refits);
     println!();
     if !msg.is_empty() {
@@ -626,9 +673,9 @@ fn detect_cpu() -> CpuInfo {
         for line in content.lines() {
             if line.starts_with("processor") {
                 cores += 1;
-            } else if line.starts_with("model name") && model.is_empty() {
-                model = line.split(':').nth(1).unwrap_or("").trim().to_string();
-            } else if line.starts_with("Hardware") && model.is_empty() {
+            } else if (line.starts_with("model name") || line.starts_with("Hardware"))
+                && model.is_empty()
+            {
                 model = line.split(':').nth(1).unwrap_or("").trim().to_string();
             }
         }
@@ -759,7 +806,7 @@ fn detect_power() -> Option<PowerInfo> {
                 || line.contains("15W")
                 || line.contains("7W");
             // Try to extract wattage
-            for part in line.split(|c| c == ' ' || c == ':') {
+            for part in line.split([' ', ':']) {
                 if let Ok(w) = part.trim().trim_end_matches('W').parse::<u32>() {
                     if w < 100 {
                         return Some(PowerInfo {
@@ -804,7 +851,7 @@ fn cmd_probe() -> Result<(), String> {
         let probe_file = refits_dir.join("hardware-profile.json");
         if let Ok(json) = serde_json::to_string_pretty(&profile) {
             fs::write(&probe_file, &json).ok();
-            saved_to = format!("\n   Recorded in: refits/hardware-profile.json");
+            saved_to = "\n   Recorded in: refits/hardware-profile.json".to_string();
         }
     }
 
