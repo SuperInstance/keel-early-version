@@ -1,17 +1,18 @@
 [package]
 name = "superinstance-keel"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "The yard you step into. Field-effect foundation for agent fleets."
 authors = ["Casey Digennaro <casey@cocapn.com>"]
 repository = "https://github.com/SuperInstance/keel"
 license = "MIT"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 
 [[bin]]
 name = "keel"
 path = "src/main.rs"
 
-# Install via: cargo install keel-cli
+# Install via: cargo install superinstance-keel
 # Binary is named 'keel' for ergonomics
 
 [dependencies]

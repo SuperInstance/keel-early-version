@@ -19,7 +19,7 @@ Keel is the first thing you install when you want the paradigm shift in your jou
 ## Install
 
 ```bash
-cargo install keel
+cargo install superinstance-keel   # see crates.io for the current release
 ```
 
 Or from source:
@@ -54,6 +54,8 @@ Shows your keel date, heading, agents, and refit history.
 ```bash
 keel prune agents/signalman "Going solo — no multi-agent coordination needed"
 ```
+
+Only paths inside the project can be pruned: no absolute paths, no `..`, not the project itself, `.keel` or `refits`.
 
 Removes the component, records the decision in your build record with the reason. Future-you will know why.
 
@@ -145,3 +147,7 @@ Future generations of your fleet — or other fleets — can consult the negativ
 ---
 
 **v0.0.1 — Laid 2026-05-09**
+
+## Version history
+
+See [CHANGELOG.md](CHANGELOG.md).
